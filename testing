@@ -1,0 +1,128 @@
+-- ============================================
+-- MySQL Create Table Queries
+-- ============================================
+
+-- Create Database (Optional)
+-- CREATE DATABASE pricing_system CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+-- USE pricing_system;
+
+-- ============================================
+-- Table 1: pricing_metadata
+-- Mapping for ads and line item ids and address
+-- ============================================
+CREATE TABLE pricing_metadata (
+    id BIGINT NOT NULL AUTO_INCREMENT,
+    campaign_id VARCHAR(255) NULL COMMENT 'Campaign ID',
+    partner_id VARCHAR(255) NULL COMMENT 'For Ads - advertiser id and offers - merchant id',
+    item_id VARCHAR(255) NULL COMMENT 'Offer ID for offer, line item id for ads',
+    status VARCHAR(50) NULL COMMENT 'Active / Inactive',
+    address_fields TEXT NULL COMMENT 'Address fields',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT 'Record creation timestamp',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT 'Last update timestamp',
+    
+    PRIMARY KEY (id)
+) ENGINE=InnoDB 
+  DEFAULT CHARSET=utf8mb4 
+  COLLATE=utf8mb4_unicode_ci 
+  COMMENT='Mapping for ads and line item ids and address';
+
+-- ============================================
+-- Table 2: pricing_setup
+-- Pricing configuration and setup data
+-- ============================================
+CREATE TABLE pricing_setup (
+    id BIGINT NOT NULL AUTO_INCREMENT,
+    campaign_id VARCHAR(255) NULL COMMENT 'Campaign ID',
+    domain VARCHAR(255) NULL COMMENT 'Offer or Ad',
+    item_id VARCHAR(255) NULL COMMENT 'Offer ID for offer not populated for ads',
+    rate_type VARCHAR(10) NULL COMMENT 'PCT or AMT (enum)',
+    currency_code VARCHAR(10) NULL COMMENT 'POC scope is only US markets and USD currency',
+    pricing_type VARCHAR(100) NULL COMMENT 'QRS_BASED_PRICING, SPLIT_FUNDING_PRICING, defaulted to QRS or CPM',
+    rate DECIMAL(15,2) NULL COMMENT 'Percentage or Amount',
+    start_date DATE NULL COMMENT 'Offer start date (optional)',
+    end_date DATE NULL COMMENT 'Offer end date (optional)',
+    invoice_type VARCHAR(50) NULL COMMENT 'Recurring or Fixed',
+    invoice_freq VARCHAR(100) NULL COMMENT 'Monthly or Comma separated - Monthly or 46,91',
+    allocated_budget_amt DECIMAL(15,2) NULL COMMENT 'Dollar amount allocated to this placement',
+    status VARCHAR(100) NULL COMMENT 'Active / Inactive - Inactive after second invoice timing',
+    status_reason VARCHAR(255) NULL COMMENT '2nd Invoiced or Removed by Business',
+    create_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT 'Record creation timestamp',
+    last_update_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT 'Last update timestamp',
+    
+    PRIMARY KEY (id)
+) ENGINE=InnoDB 
+  DEFAULT CHARSET=utf8mb4 
+  COLLATE=utf8mb4_unicode_ci 
+  COMMENT='Pricing configuration and setup data';
+
+-- ============================================
+-- Indexes for pricing_metadata table
+-- ============================================
+CREATE INDEX idx_pricing_metadata_campaign_id ON pricing_metadata(campaign_id);
+CREATE INDEX idx_pricing_metadata_partner_id ON pricing_metadata(partner_id);
+CREATE INDEX idx_pricing_metadata_item_id ON pricing_metadata(item_id);
+CREATE INDEX idx_pricing_metadata_status ON pricing_metadata(status);
+CREATE INDEX idx_pricing_metadata_campaign_partner ON pricing_metadata(campaign_id, partner_id);
+CREATE INDEX idx_pricing_metadata_campaign_item ON pricing_metadata(campaign_id, item_id);
+CREATE INDEX idx_pricing_metadata_created_at ON pricing_metadata(created_at);
+
+-- ============================================
+-- Indexes for pricing_setup table
+-- ============================================
+CREATE INDEX idx_pricing_setup_campaign_id ON pricing_setup(campaign_id);
+CREATE INDEX idx_pricing_setup_domain ON pricing_setup(domain);
+CREATE INDEX idx_pricing_setup_item_id ON pricing_setup(item_id);
+CREATE INDEX idx_pricing_setup_rate_type ON pricing_setup(rate_type);
+CREATE INDEX idx_pricing_setup_currency_code ON pricing_setup(currency_code);
+CREATE INDEX idx_pricing_setup_pricing_type ON pricing_setup(pricing_type);
+CREATE INDEX idx_pricing_setup_status ON pricing_setup(status);
+CREATE INDEX idx_pricing_setup_invoice_type ON pricing_setup(invoice_type);
+CREATE INDEX idx_pricing_setup_campaign_domain ON pricing_setup(campaign_id, domain);
+CREATE INDEX idx_pricing_setup_campaign_item ON pricing_setup(campaign_id, item_id);
+CREATE INDEX idx_pricing_setup_start_date ON pricing_setup(start_date);
+CREATE INDEX idx_pricing_setup_end_date ON pricing_setup(end_date);
+CREATE INDEX idx_pricing_setup_create_timestamp ON pricing_setup(create_timestamp);
+
+-- ============================================
+-- Sample Data Inserts (Optional - for testing)
+-- ============================================
+
+-- Insert sample pricing_metadata records
+INSERT INTO pricing_metadata (campaign_id, partner_id, item_id, status, address_fields) VALUES
+('CAMP_001', 'PARTNER_123', 'ITEM_456', 'Active', '123 Main Street, New York, NY 10001'),
+('CAMP_002', 'PARTNER_789', 'ITEM_789', 'Active', '456 Oak Avenue, Los Angeles, CA 90210'),
+('CAMP_003', 'PARTNER_456', 'ITEM_123', 'Inactive', '789 Pine Road, Chicago, IL 60601');
+
+-- Insert sample pricing_setup records
+INSERT INTO pricing_setup (
+    campaign_id, domain, item_id, rate_type, currency_code, pricing_type, 
+    rate, start_date, end_date, invoice_type, invoice_freq, 
+    allocated_budget_amt, status, status_reason
+) VALUES
+('CAMP_001', 'Ads', 'ITEM_456', 'PCT', 'USD', 'QRS_BASED_PRICING', 
+ 12.50, '2025-01-01', '2025-12-31', 'Recurring', 'Monthly', 
+ 50000.00, 'Active', 'Initial Campaign Setup'),
+ 
+('CAMP_002', 'Offer', 'ITEM_789', 'AMT', 'USD', 'SPLIT_FUNDING_PRICING', 
+ 5.00, '2025-02-01', '2025-08-31', 'Fixed', '46,91', 
+ 25000.00, 'Active', 'Promotional Campaign'),
+ 
+('CAMP_003', 'Ads', 'ITEM_123', 'PCT', 'USD', 'QRS_BASED_PRICING', 
+ 15.75, '2024-12-01', '2025-06-30', 'Recurring', 'Monthly', 
+ 75000.00, 'Inactive', '2nd Invoiced');
+
+-- ============================================
+-- Verification Queries
+-- ============================================
+
+-- Check table structure
+-- DESCRIBE pricing_metadata;
+-- DESCRIBE pricing_setup;
+
+-- Check sample data
+-- SELECT * FROM pricing_metadata;
+-- SELECT * FROM pricing_setup;
+
+-- Check indexes
+-- SHOW INDEX FROM pricing_metadata;
+-- SHOW INDEX FROM pricing_setup;
