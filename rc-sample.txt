@@ -1,0 +1,580 @@
+import csv
+import random
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, date
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+"""
+Single-file RC fulfillment generator with embedded combiner.
+
+Edit the CONFIG section below and run this file. It will:
+- Read pricing from pricing_setup.csv
+- Generate rc_fulfillment rows per offer according to scenario percentages and minimums
+- Amounts use a random uniform in [QRS_MIN, QRS_MAX] with 2 decimals
+- Compute fulfillment as qrs * rate/100; returns negate fulfillment and set qrs to 0
+- Ensure S3 repurchase reuses its purchase amount
+- Write rc_fulfillment.csv (or *_generated.csv if overwrite=False)
+- Write combined_table.csv using embedded combiner logic
+
+Schema written for RC file:
+ off r_id, fulfillment_id, cust_id,
+ fulfillment_curr_cd, fulfillment_local_am, fulfillment_usd_am, fulfillment_market_decimal, fulfillment_ts,
+ qrs_curr_cd, qrs_local_am, qrs_usd_am, qrs_market_decimal,
+ creat_ts, sum_ingestion_time
+
+Time windows:
+ - S1 purchase within [offer_start, offer_end]
+ - S2 return after purchase, within [offer_start, second_invoice]
+ - S3 repurchase after return, within [offer_start, offer_end]
+If any dates are missing from pricing, safe fallbacks are applied.
+"""
+
+# ========================
+# CONFIG - EDIT AS NEEDED
+# ========================
+CONFIG = {
+    # Required: path to pricing setup CSV
+    "pricing_setup_path": r"d:\\Org\\Region\\axp\\pric_rc\\pricing_setup.csv",
+
+    # Output paths (when overwrite=True they exactly match existing files)
+    "rc_output_path": r"d:\\Org\\Region\\axp\\test\\rc_fulfillment.csv",
+    "combined_output_path": r"d:\\Org\\Region\\axp\\test\\combined_table.csv",
+
+    # Overwrite existing files. If False, will write *_generated.csv alongside originals
+    "overwrite": False,
+
+    # Optional: restrict generation to specific offer IDs (strings). If empty or None, use all offers in pricing
+    "offer_ids": [],  # e.g., ["1001257920", "1001261211"]
+
+    # Number of RC "records" (rows) to generate per offer (includes all events)
+    # Example: 10 records per offer across scenarios according to percentages
+    "records_per_offer": 12,
+
+    # Scenario distribution as percentages that sum to 100 (by RC rows, not scenario-count)
+    # S1 consumes 1 row per instance; S2 consumes 2 (purchase+return); S3 consumes 3 (purchase+return+repurchase)
+    "scenario_percentages": {"S1": 30, "S2": 40, "S3": 30},
+
+    # Minimum scenario instances per offer (instance counts, not RC row counts)
+    # Note each S2 instance contributes 2 rows, S3 contributes 3 rows
+    "scenario_minimums": {"S1": 1, "S2": 1, "S3": 1},
+
+    # QRS USD amount range (inclusive) for random generation
+    "qrs_min": 1000.0,
+    "qrs_max": 20000.0,
+
+    # Ensure S1/S2 purchase amounts are unique across the entire file (rounded to 2 decimals).
+    # S3 repurchase reuses its purchase amount by design.
+    "ensure_unique_purchases": True,
+
+    # Random seed for reproducibility (set to None to use system randomness)
+    "random_seed": 42,
+}
+
+# ========================
+# Implementation
+# ========================
+
+RC_FIELDS = [
+    "offr_id",
+    "fulfillment_id",
+    "cust_id",
+    "fulfillment_curr_cd",
+    "fulfillment_local_am",
+    "fulfillment_usd_am",
+    "fulfillment_market_decimal",
+    "fulfillment_ts",
+    "qrs_curr_cd",
+    "qrs_local_am",
+    "qrs_usd_am",
+    "qrs_market_decimal",
+    "creat_ts",
+    "sum_ingestion_time",
+]
+
+COMBINED_FIELDS = [
+    "offerid",
+    "custId",
+    "fulfillment_usd_am",
+    "rate",
+    "qrs_usd_am",
+    "status",
+    "fullfiment_ts",
+    "start_date",
+    "end_date",
+    "first_invoice",
+    "second_invoice",
+    "check_fd",
+]
+
+@dataclass
+class PricingRow:
+    offr_id: str
+    rate: float
+    status: str
+    offer_start_dt: Optional[date]
+    offer_end_dt: Optional[date]
+    first_invoice_dt: Optional[date]
+    second_invoice_dt: Optional[date]
+
+
+def parse_mmddyy(s: str) -> Optional[date]:
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%m/%d/%y").date()
+    except Exception:
+        return None
+
+
+def parse_pricing(pricing_path: Path) -> Dict[str, PricingRow]:
+    out: Dict[str, PricingRow] = {}
+    with pricing_path.open(newline="", encoding="utf-8") as f:
+        rdr = csv.DictReader(f)
+        for r in rdr:
+            offr_id = (r.get("offr_id") or "").strip()
+            if not offr_id:
+                continue
+            rate_str = (r.get("rate") or "0").strip()
+            try:
+                rate = float(rate_str)
+            except Exception:
+                rate = 0.0
+            out[offr_id] = PricingRow(
+                offr_id=offr_id,
+                rate=rate,
+                status=(r.get("status") or "").strip(),
+                offer_start_dt=parse_mmddyy(r.get("offer_start_dt")),
+                offer_end_dt=parse_mmddyy(r.get("offer_end_dt")),
+                first_invoice_dt=parse_mmddyy(r.get("first_invoice_dt")),
+                second_invoice_dt=parse_mmddyy(r.get("second_invoice_dt")),
+            )
+    return out
+
+
+def ymd(ts: datetime) -> str:
+    # With microseconds and UTC suffix to match existing format
+    return ts.strftime("%Y-%m-%d %H:%M:%S.%f") + " UTC"
+
+
+def random_date_between(d0: date, d1: date) -> date:
+    if d0 > d1:
+        d0, d1 = d1, d0
+    days = (d1 - d0).days
+    if days < 0:
+        days = 0
+    offset = random.randint(0, max(0, days))
+    return d0 + timedelta(days=offset)
+
+
+def clamp_dates(p: PricingRow) -> Tuple[date, date, date, date]:
+    # Provide safe, monotonic fallbacks if any pricing dates are missing
+    today = date.today()
+    start = p.offer_start_dt or today
+    end = p.offer_end_dt or (start + timedelta(days=45))
+    if end < start:
+        end = start
+    fi = p.first_invoice_dt or end
+    si = p.second_invoice_dt or (fi + timedelta(days=45))
+    if fi < start:
+        fi = start
+    if si < fi:
+        si = fi
+    return start, end, fi, si
+
+
+def allocate_scenarios(records: int, pct: Dict[str, int], mins: Dict[str, int]) -> Tuple[int, int, int]:
+    """Return counts of S1, S2, S3 instances whose row-costs are 1,2,3 respectively.
+    Tries to meet percentage by rows and respect minimums, fitting exactly into `records` rows.
+    """
+    p1 = max(0, int(pct.get("S1", 0)))
+    p2 = max(0, int(pct.get("S2", 0)))
+    p3 = max(0, int(pct.get("S3", 0)))
+    if (p1 + p2 + p3) != 100:
+        raise ValueError("scenario_percentages must sum to 100")
+
+    m1 = max(0, int(mins.get("S1", 0)))
+    m2 = max(0, int(mins.get("S2", 0)))
+    m3 = max(0, int(mins.get("S3", 0)))
+
+    min_rows = m1 * 1 + m2 * 2 + m3 * 3
+    if records < min_rows:
+        raise ValueError(f"records_per_offer={records} too small for scenario minimums requiring at least {min_rows} rows")
+
+    # Initial guess by rows -> instances
+    target_r1 = round(records * p1 / 100)
+    target_r2 = round(records * p2 / 100)
+    # ensure the last picks up rounding
+    target_r3 = records - target_r1 - target_r2
+
+    s1 = target_r1 // 1
+    s2 = target_r2 // 2
+    s3 = target_r3 // 3
+
+    # Ensure minimums
+    s1 = max(s1, m1)
+    s2 = max(s2, m2)
+    s3 = max(s3, m3)
+
+    def rows_cost(a: int, b: int, c: int) -> int:
+        return a + 2 * b + 3 * c
+
+    # Adjust to exactly match row budget
+    budget = records
+    current = rows_cost(s1, s2, s3)
+
+    # If too many rows, reduce from the highest-cost scenarios first (S3 -> S2 -> S1), but not below mins
+    while current > budget:
+        if s3 > m3 and current - 3 >= budget:
+            s3 -= 1
+        elif s2 > m2 and current - 2 >= budget:
+            s2 -= 1
+        elif s1 > m1 and current - 1 >= budget:
+            s1 -= 1
+        else:
+            # Reduce the smallest possible even if it crosses budget; the next section will add back
+            if s3 > m3:
+                s3 -= 1
+            elif s2 > m2:
+                s2 -= 1
+            elif s1 > m1:
+                s1 -= 1
+            else:
+                break
+        current = rows_cost(s1, s2, s3)
+
+    # If too few rows, add to scenarios to consume remaining rows, preferring to keep percentages roughly
+    while current < budget:
+        remaining = budget - current
+        # pick the scenario whose per-instance rows best fits remaining and nudges percentages toward targets
+        choices = []
+        # compute desired rows by pct
+        desired_r1 = records * p1 / 100
+        desired_r2 = records * p2 / 100
+        desired_r3 = records * p3 / 100
+        cur_r1 = s1 * 1
+        cur_r2 = s2 * 2
+        cur_r3 = s3 * 3
+        deficit = [
+            (abs((cur_r1 + 1) - desired_r1), "S1"),
+            (abs((cur_r2 + 2) - desired_r2), "S2") if remaining >= 2 else (float("inf"), "S2"),
+            (abs((cur_r3 + 3) - desired_r3), "S3") if remaining >= 3 else (float("inf"), "S3"),
+        ]
+        deficit.sort()
+        picked = None
+        for _, lab in deficit:
+            if lab == "S3" and remaining >= 3:
+                s3 += 1
+                picked = "S3"
+                break
+            if lab == "S2" and remaining >= 2:
+                s2 += 1
+                picked = "S2"
+                break
+            if lab == "S1" and remaining >= 1:
+                s1 += 1
+                picked = "S1"
+                break
+        if not picked:
+            # cannot fit more
+            break
+        current = rows_cost(s1, s2, s3)
+
+    return s1, s2, s3
+
+
+def fmt_money2(x: float) -> str:
+    return f"{x:.2f}"
+
+
+def usd_to_local_cents(x: float) -> int:
+    # Simple mapping: 1 USD -> 100 local cents. Adjust as needed for FX.
+    return int(round(x * 100))
+
+
+def gen_fulfillment_id() -> str:
+    return str(uuid.uuid4())
+
+
+def gen_cust_id(global_counter: int) -> str:
+    return f"CUST{global_counter:05d}"
+
+
+def event_row(
+    offer_id: str,
+    cust_id: str,
+    is_return: bool,
+    qrs_amount: float,
+    rate: float,
+    ts: datetime,
+) -> Dict[str, str]:
+    # Compute fulfillment amounts
+    if is_return:
+        fulfillment_usd = -round(qrs_amount * rate / 100.0, 2)
+        qrs_usd = 0.0
+    else:
+        fulfillment_usd = round(qrs_amount * rate / 100.0, 2)
+        qrs_usd = qrs_amount
+
+    row = {
+        "offr_id": offer_id,
+        "fulfillment_id": gen_fulfillment_id(),
+        "cust_id": cust_id,
+        "fulfillment_curr_cd": "USD",
+        "fulfillment_local_am": str(usd_to_local_cents(abs(fulfillment_usd)) if is_return else usd_to_local_cents(fulfillment_usd)),
+        "fulfillment_usd_am": fmt_money2(abs(fulfillment_usd)) if is_return else fmt_money2(fulfillment_usd),
+        "fulfillment_market_decimal": "2",
+        "fulfillment_ts": ymd(ts),
+        "qrs_curr_cd": "USD",
+        "qrs_local_am": str(usd_to_local_cents(qrs_usd)),
+        "qrs_usd_am": fmt_money2(qrs_usd),
+        "qrs_market_decimal": "2",
+        "creat_ts": ymd(ts),
+        "sum_ingestion_time": ymd(ts),
+    }
+
+    # For returns, local and usd amounts are negative in existing data; emulate that by prefixing '-' for fulfillment fields
+    if is_return:
+        row["fulfillment_local_am"] = "-" + row["fulfillment_local_am"]
+        row["fulfillment_usd_am"] = "-" + row["fulfillment_usd_am"]
+    return row
+
+
+def pick_unique_amount(min_v: float, max_v: float, used: set) -> float:
+    # Try up to N attempts to find an unused 2-decimal amount
+    for _ in range(10000):
+        val = round(random.uniform(min_v, max_v), 2)
+        if val not in used:
+            used.add(val)
+            return val
+    # Fallback: return even if not unique
+    return round(random.uniform(min_v, max_v), 2)
+
+
+def generate_for_offer(
+    p: PricingRow,
+    records_per_offer: int,
+    pct: Dict[str, int],
+    mins: Dict[str, int],
+    qrs_min: float,
+    qrs_max: float,
+    ensure_unique: bool,
+    cust_counter_start: int,
+    used_amounts: set,
+) -> Tuple[List[Dict[str, str]], int]:
+    rows: List[Dict[str, str]] = []
+    s1_cnt, s2_cnt, s3_cnt = allocate_scenarios(records_per_offer, pct, mins)
+
+    start, end, fi, si = clamp_dates(p)
+
+    cust_counter = cust_counter_start
+
+    for _ in range(s1_cnt):
+        cust_counter += 1
+        cust_id = gen_cust_id(cust_counter)
+        # Purchase within [start, end]
+        purchase_d = random_date_between(start, end)
+        ts0 = datetime.combine(purchase_d, datetime.min.time()) + timedelta(
+            seconds=random.randint(0, 86399), microseconds=random.randint(0, 999999)
+        )
+        amount = pick_unique_amount(qrs_min, qrs_max, used_amounts) if ensure_unique else round(
+            random.uniform(qrs_min, qrs_max), 2
+        )
+        rows.append(event_row(p.offr_id, cust_id, False, amount, p.rate, ts0))
+
+    for _ in range(s2_cnt):
+        cust_counter += 1
+        cust_id = gen_cust_id(cust_counter)
+        # Purchase within [start, end]
+        purchase_d = random_date_between(start, end)
+        ts0 = datetime.combine(purchase_d, datetime.min.time()) + timedelta(
+            seconds=random.randint(0, 86399), microseconds=random.randint(0, 999999)
+        )
+        amount = pick_unique_amount(qrs_min, qrs_max, used_amounts) if ensure_unique else round(
+            random.uniform(qrs_min, qrs_max), 2
+        )
+        rows.append(event_row(p.offr_id, cust_id, False, amount, p.rate, ts0))
+        # Return in [max(start, purchase), si]
+        ret_start = max(start, ts0.date())
+        ret_end = max(ret_start, si)
+        return_d = random_date_between(ret_start, ret_end)
+        ts1 = datetime.combine(return_d, datetime.min.time()) + timedelta(
+            seconds=random.randint(0, 86399), microseconds=random.randint(0, 999999)
+        )
+        # Ensure chronological order
+        if ts1 <= ts0:
+            ts1 = ts0 + timedelta(days=1)
+        rows.append(event_row(p.offr_id, cust_id, True, amount, p.rate, ts1))
+
+    for _ in range(s3_cnt):
+        cust_counter += 1
+        cust_id = gen_cust_id(cust_counter)
+        # Purchase within [start, end]
+        purchase_d = random_date_between(start, end)
+        ts0 = datetime.combine(purchase_d, datetime.min.time()) + timedelta(
+            seconds=random.randint(0, 86399), microseconds=random.randint(0, 999999)
+        )
+        amount = pick_unique_amount(qrs_min, qrs_max, used_amounts) if ensure_unique else round(
+            random.uniform(qrs_min, qrs_max), 2
+        )
+        rows.append(event_row(p.offr_id, cust_id, False, amount, p.rate, ts0))
+        # Return in [max(start, purchase), si]
+        ret_start = max(start, ts0.date())
+        ret_end = max(ret_start, si)
+        return_d = random_date_between(ret_start, ret_end)
+        ts1 = datetime.combine(return_d, datetime.min.time()) + timedelta(
+            seconds=random.randint(0, 86399), microseconds=random.randint(0, 999999)
+        )
+        if ts1 <= ts0:
+            ts1 = ts0 + timedelta(days=1)
+        rows.append(event_row(p.offr_id, cust_id, True, amount, p.rate, ts1))
+        # Repurchase in [max(start, return), end]
+        rep_start = max(start, ts1.date())
+        rep_end = max(rep_start, end)
+        rep_d = random_date_between(rep_start, rep_end)
+        ts2 = datetime.combine(rep_d, datetime.min.time()) + timedelta(
+            seconds=random.randint(0, 86399), microseconds=random.randint(0, 999999)
+        )
+        if ts2 <= ts1:
+            ts2 = ts1 + timedelta(days=1)
+        # Repurchase uses the same amount as the original purchase for S3
+        rows.append(event_row(p.offr_id, cust_id, False, amount, p.rate, ts2))
+
+    return rows, cust_counter
+
+
+# -------- Embedded combiner (from combine_rc_pricing.py) --------
+
+def _parse_fullfiment_ts(s: str) -> Optional[datetime]:
+    if not s:
+        return None
+    s = s.strip().replace(" UTC", "")
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt)
+        except Exception:
+            continue
+    return None
+
+
+def generate_combined(rc_path: Path, pricing_map: Dict[str, PricingRow], out_path: Path) -> None:
+    with rc_path.open(newline="", encoding="utf-8") as rc_f, out_path.open(
+        "w", newline="", encoding="utf-8"
+    ) as out_f:
+        rc_reader = csv.DictReader(rc_f)
+        writer = csv.DictWriter(out_f, fieldnames=COMBINED_FIELDS)
+        writer.writeheader()
+
+        missing_offers = set()
+
+        for r in rc_reader:
+            offerid = (r.get("offr_id") or "").strip()
+            p = pricing_map.get(offerid)
+            if not p:
+                missing_offers.add(offerid)
+                continue
+
+            start_dt, end_dt, _, _ = clamp_dates(p)
+            f_ts_raw = r.get("fulfillment_ts", "")
+            f_ts = _parse_fullfiment_ts(f_ts_raw)
+            check_fd = False
+            if f_ts:
+                fd = f_ts.date()
+                check_fd = (start_dt <= fd <= end_dt)
+
+            out_row = {
+                "offerid": offerid,
+                "custId": r.get("cust_id", ""),
+                "fulfillment_usd_am": r.get("fulfillment_usd_am", ""),
+                "rate": f"{p.rate:.0f}" if p.rate.is_integer() else f"{p.rate}",
+                "qrs_usd_am": r.get("qrs_usd_am", ""),
+                "status": p.status,
+                "fullfiment_ts": f_ts_raw,
+                "start_date": start_dt.strftime("%m/%d/%y"),
+                "end_date": end_dt.strftime("%m/%d/%y"),
+                "first_invoice": (p.first_invoice_dt or start_dt).strftime("%m/%d/%y"),
+                "second_invoice": (p.second_invoice_dt or end_dt).strftime("%m/%d/%y"),
+                "check_fd": "true" if check_fd else "false",
+            }
+            writer.writerow(out_row)
+
+    if missing_offers:
+        print(
+            f"Warning: {len(missing_offers)} RC offer id(s) not found in pricing: "
+            + ", ".join(sorted(x for x in missing_offers if x))
+        )
+
+
+# ------------------ driver ------------------
+
+def main():
+    cfg = CONFIG.copy()
+    if cfg.get("random_seed") is not None:
+        random.seed(cfg["random_seed"])
+
+    pricing_path = Path(cfg["pricing_setup_path"])  # required
+    pricing_map = parse_pricing(pricing_path)
+
+    # Offers to generate
+    selected_offers = cfg.get("offer_ids") or []
+    if selected_offers:
+        selected_offers = [str(x).strip() for x in selected_offers if str(x).strip()]
+        missing = [x for x in selected_offers if x not in pricing_map]
+        if missing:
+            print(f"Warning: {len(missing)} requested offer id(s) not found in pricing and will be skipped: {', '.join(missing)}")
+        offers = [pricing_map[x] for x in selected_offers if x in pricing_map]
+    else:
+        offers = list(pricing_map.values())
+
+    records_per_offer = int(cfg.get("records_per_offer", 12))
+    pct = cfg.get("scenario_percentages", {"S1": 30, "S2": 40, "S3": 30})
+    mins = cfg.get("scenario_minimums", {"S1": 1, "S2": 1, "S3": 1})
+    qrs_min = float(cfg.get("qrs_min", 1000.0))
+    qrs_max = float(cfg.get("qrs_max", 20000.0))
+    ensure_unique = bool(cfg.get("ensure_unique_purchases", True))
+
+    overwrite = bool(cfg.get("overwrite", False))
+    rc_out = Path(cfg["rc_output_path"]) if overwrite else Path(str(cfg["rc_output_path"]).replace(".csv", "_generated.csv"))
+    combined_out = Path(cfg["combined_output_path"]) if overwrite else Path(str(cfg["combined_output_path"]).replace(".csv", "_generated.csv"))
+
+    used_amounts: set = set()
+    all_rows: List[Dict[str, str]] = []
+    cust_counter = 0
+
+    for p in offers:
+        try:
+            rows, cust_counter = generate_for_offer(
+                p,
+                records_per_offer,
+                pct,
+                mins,
+                qrs_min,
+                qrs_max,
+                ensure_unique,
+                cust_counter,
+                used_amounts,
+            )
+            all_rows.extend(rows)
+        except Exception as e:
+            print(f"Error generating for offer {p.offr_id}: {e}")
+
+    # Write RC
+    with rc_out.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=RC_FIELDS)
+        w.writeheader()
+        for r in all_rows:
+            w.writerow(r)
+
+    print(f"Wrote RC: {rc_out} (rows={len(all_rows)})")
+
+    # Write combined
+    # Reuse parsed pricing_map into simpler dict keyed by offer_id for combiner
+    pricing_by_id = {p.offr_id: p for p in pricing_map.values()}
+    generate_combined(rc_out, pricing_by_id, combined_out)
+    print(f"Wrote combined: {combined_out}")
+
+
+if __name__ == "__main__":
+    main()
