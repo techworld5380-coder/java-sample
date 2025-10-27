@@ -32,15 +32,16 @@ If any dates are missing from pricing, safe fallbacks are applied.
 """
 
 # ========================
-# CONFIG - EDIT AS NEEDED
+# CONFIG - EDIT AS NEEDED (used as defaults; can be overridden by CLI)
 # ========================
 CONFIG = {
+    # Paths are resolved relative to the script directory if not absolute
     # Required: path to pricing setup CSV
-    "pricing_setup_path": r"d:\\Org\\Region\\axp\\pric_rc\\pricing_setup.csv",
+    "pricing_setup_path": "pricing_setup.csv",
 
-    # Output paths (when overwrite=True they exactly match existing files)
-    "rc_output_path": r"d:\\Org\\Region\\axp\\test\\rc_fulfillment.csv",
-    "combined_output_path": r"d:\\Org\\Region\\axp\\test\\combined_table.csv",
+    # Output paths (when overwrite=True they exactly match these files)
+    "rc_output_path": "rc_fulfillment.csv",
+    "combined_output_path": "combined_table.csv",
 
     # Overwrite existing files. If False, will write *_generated.csv alongside originals
     "overwrite": False,
@@ -507,14 +508,99 @@ def generate_combined(rc_path: Path, pricing_map: Dict[str, PricingRow], out_pat
         )
 
 
-# ------------------ driver ------------------
+# ------------------ CLI & driver ------------------
+import argparse
+
+def _resolve(base: Path, p: str) -> Path:
+    """Resolve paths cross-platform: expand ~, make absolute relative to script dir when not absolute."""
+    pp = Path(p).expanduser()
+    if pp.is_absolute():
+        return pp
+    return (base / pp).resolve()
+
+def _parse_offers(val: Optional[str]) -> List[str]:
+    if not val:
+        return []
+    # support comma-separated or space-separated lists
+    parts = []
+    for chunk in val.replace(",", " ").split():
+        c = chunk.strip()
+        if c:
+            parts.append(c)
+    return parts
 
 def main():
     cfg = CONFIG.copy()
+    script_dir = Path(__file__).resolve().parent
+
+    # CLI parser (all args optional; override CONFIG defaults)
+    parser = argparse.ArgumentParser(description="RC Fulfillment Generator (cross-platform, Python 3.8+)")
+    parser.add_argument("--pricing", dest="pricing_setup_path", help="Path to pricing_setup.csv")
+    parser.add_argument("--offers", dest="offers", help="Offer IDs to include (comma or space separated)")
+    parser.add_argument("--records-per-offer", type=int, help="Total RC rows per offer (S1=1, S2=2, S3=3 rows)")
+    parser.add_argument("--pct-s1", type=int, help="Percentage of rows for scenario S1")
+    parser.add_argument("--pct-s2", type=int, help="Percentage of rows for scenario S2")
+    parser.add_argument("--pct-s3", type=int, help="Percentage of rows for scenario S3")
+    parser.add_argument("--min-s1", type=int, help="Minimum S1 instances per offer")
+    parser.add_argument("--min-s2", type=int, help="Minimum S2 instances per offer")
+    parser.add_argument("--min-s3", type=int, help="Minimum S3 instances per offer")
+    parser.add_argument("--qrs-min", type=float, help="Minimum QRS USD amount")
+    parser.add_argument("--qrs-max", type=float, help="Maximum QRS USD amount")
+    parser.add_argument("--seed", type=int, help="Random seed for reproducibility")
+    parser.add_argument("--ensure-unique", action="store_true", help="Ensure S1/S2 purchase amounts are unique globally")
+    parser.add_argument("--no-ensure-unique", action="store_true", help="Disable uniqueness for S1/S2 purchases")
+    parser.add_argument("--rc-out", dest="rc_output_path", help="Output RC CSV path")
+    parser.add_argument("--combined-out", dest="combined_output_path", help="Output combined CSV path")
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite exact output paths instead of writing *_generated.csv")
+
+    args = parser.parse_args()
+
+    # Apply CLI overrides into cfg
+    if args.pricing_setup_path:
+        cfg["pricing_setup_path"] = args.pricing_setup_path
+    if args.offers:
+        cfg["offer_ids"] = _parse_offers(args.offers)
+    if args.records_per_offer is not None:
+        cfg["records_per_offer"] = args.records_per_offer
+    if args.pct_s1 is not None or args.pct_s2 is not None or args.pct_s3 is not None:
+        pct = cfg.get("scenario_percentages", {}).copy()
+        if args.pct_s1 is not None:
+            pct["S1"] = args.pct_s1
+        if args.pct_s2 is not None:
+            pct["S2"] = args.pct_s2
+        if args.pct_s3 is not None:
+            pct["S3"] = args.pct_s3
+        cfg["scenario_percentages"] = pct
+    if args.min_s1 is not None or args.min_s2 is not None or args.min_s3 is not None:
+        mins = cfg.get("scenario_minimums", {}).copy()
+        if args.min_s1 is not None:
+            mins["S1"] = args.min_s1
+        if args.min_s2 is not None:
+            mins["S2"] = args.min_s2
+        if args.min_s3 is not None:
+            mins["S3"] = args.min_s3
+        cfg["scenario_minimums"] = mins
+    if args.qrs_min is not None:
+        cfg["qrs_min"] = args.qrs_min
+    if args.qrs_max is not None:
+        cfg["qrs_max"] = args.qrs_max
+    if args.seed is not None:
+        cfg["random_seed"] = args.seed
+    if args.ensure_unique:
+        cfg["ensure_unique_purchases"] = True
+    if args.no_ensure_unique:
+        cfg["ensure_unique_purchases"] = False
+    if args.rc_output_path:
+        cfg["rc_output_path"] = args.rc_output_path
+    if args.combined_output_path:
+        cfg["combined_output_path"] = args.combined_output_path
+    if args.overwrite:
+        cfg["overwrite"] = True
     if cfg.get("random_seed") is not None:
         random.seed(cfg["random_seed"])
 
-    pricing_path = Path(cfg["pricing_setup_path"])  # required
+    # Resolve paths cross-platform relative to script dir
+    pricing_path = _resolve(script_dir, cfg["pricing_setup_path"])  # required
     pricing_map = parse_pricing(pricing_path)
 
     # Offers to generate
@@ -536,8 +622,10 @@ def main():
     ensure_unique = bool(cfg.get("ensure_unique_purchases", True))
 
     overwrite = bool(cfg.get("overwrite", False))
-    rc_out = Path(cfg["rc_output_path"]) if overwrite else Path(str(cfg["rc_output_path"]).replace(".csv", "_generated.csv"))
-    combined_out = Path(cfg["combined_output_path"]) if overwrite else Path(str(cfg["combined_output_path"]).replace(".csv", "_generated.csv"))
+    rc_path_cfg = _resolve(script_dir, cfg["rc_output_path"])
+    combined_path_cfg = _resolve(script_dir, cfg["combined_output_path"])
+    rc_out = rc_path_cfg if overwrite else Path(str(rc_path_cfg)).with_name(rc_path_cfg.stem + "_generated" + rc_path_cfg.suffix)
+    combined_out = combined_path_cfg if overwrite else Path(str(combined_path_cfg)).with_name(combined_path_cfg.stem + "_generated" + combined_path_cfg.suffix)
 
     used_amounts: set = set()
     all_rows: List[Dict[str, str]] = []
